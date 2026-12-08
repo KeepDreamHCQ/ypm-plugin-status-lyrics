@@ -1,7 +1,7 @@
 import { extractOriginalLines, findActiveLine, hasUsableLyrics, parseLrc, trackKey } from "./lyrics.js";
 import { resolveLyricsForTrack } from "./resolver.js";
 
-const HELPER_BIN = "bin/darwin-arm64/statusbar-lyrics";
+const ARCH_MAP = { arm64: "arm64", amd64: "amd64", x64: "amd64", x86_64: "amd64" };
 const RESYNC_MS = 15000;
 const SPAWN_RETRY_MS = 3000;
 const CACHE_KEY = "fallbackLyricsCacheV1";
@@ -25,6 +25,14 @@ let lastSpawnAttempt = 0;
 let permissionHintShown = false;
 let unsupportedPlatformLogged = false;
 let activeSearchController = null;
+let chmodDone = false;
+let chmodPromise = null;
+
+function resolveHelperBin(h) {
+  if (!h || h.platform !== "darwin") return null;
+  const arch = ARCH_MAP[h.arch];
+  return arch ? `bin/darwin-${arch}/statusbar-lyrics` : null;
+}
 
 function getHost() {
   return globalThis.host;
@@ -58,7 +66,8 @@ function ensureHelper(text) {
   const h = getHost();
   if (!h) return null;
 
-  if (h.platform !== "darwin" || h.arch !== "arm64") {
+  const binPath = resolveHelperBin(h);
+  if (!binPath) {
     if (!unsupportedPlatformLogged) {
       unsupportedPlatformLogged = true;
       console.warn(`statusbar-lyrics: unsupported platform ${h.platform}/${h.arch}`);
@@ -76,7 +85,7 @@ function ensureHelper(text) {
 
   try {
     const args = h.pid ? ["--parent-pid", String(h.pid)] : [];
-    const proc = h.spawn(HELPER_BIN, args);
+    const proc = h.spawn(binPath, args);
     helper = proc;
     lastSentText = null;
     permissionHintShown = false;
@@ -105,13 +114,37 @@ function ensureHelper(text) {
     return proc;
   } catch (e) {
     const msg = String(e && e.message ? e.message : e);
-    if (/not allowed|settings|permission/i.test(msg)) {
+    if (/not allowed|in Settings|process permission/i.test(msg)) {
       if (!permissionHintShown) {
         permissionHintShown = true;
         try {
           h.ui?.toast?.("请在插件设置中开启「允许运行本机程序」");
         } catch {}
         console.warn("statusbar-lyrics spawn blocked by permission:", msg);
+      }
+    } else if (!chmodDone && !chmodPromise && h.dir) {
+      try {
+        // ZIP-installed plugins lose executable bits on macOS; restore +x once for our helper binary.
+        const ch = h.spawn("/bin/chmod", ["u+x", `${h.dir}/${binPath}`]);
+        chmodPromise = Promise.resolve(ch.wait()).then(
+          (code) => {
+            chmodPromise = null;
+            if (code === 0) {
+              chmodDone = true;
+              lastSpawnAttempt = 0;
+              syncDisplay();
+            } else {
+              console.warn("statusbar-lyrics chmod exited:", code);
+            }
+          },
+          (err) => {
+            chmodPromise = null;
+            console.warn("statusbar-lyrics chmod wait failed:", err);
+          },
+        );
+      } catch (chmodErr) {
+        chmodPromise = null;
+        console.warn("statusbar-lyrics chmod failed:", chmodErr);
       }
     } else {
       console.warn("statusbar-lyrics spawn failed:", msg);

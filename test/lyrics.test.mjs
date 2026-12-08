@@ -986,3 +986,135 @@ test("index.js treats host placeholder lyric [00:00.00]暂无歌词 as missing a
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "那是一座座山连着山的小村庄" }) + "\n");
 });
+
+test("index.js recovers missing +x permission after ZIP install via /bin/chmod", async (t) => {
+  const spawned = [];
+  let executable = false;
+  const track = { source: "netease", id: "z1", name: "ZipSong", duration: 180000 };
+  let currentSnapshot = {
+    track,
+    playing: true,
+    position: 0,
+    duration: 180000,
+    updatedAt: Date.now(),
+  };
+  const lyricsSnapshot = {
+    track,
+    loading: false,
+    lyrics: { lines: [{ start: 0, text: "修复权限后的歌词" }] },
+  };
+
+  const previousHost = globalThis.host;
+  globalThis.host = {
+    platform: "darwin",
+    arch: "arm64",
+    dir: "/tmp/ypm-test",
+    pid: 81818,
+    ui: { toast() {} },
+    player: {
+      async current() { return currentSnapshot; },
+      async lyrics() { return lyricsSnapshot; },
+    },
+    spawn(cmd, args) {
+      if (cmd === "/bin/chmod") {
+        spawned.push({ cmd, args });
+        executable = true;
+        return {
+          pid: 9401,
+          wait: async () => 0,
+          write() {},
+          kill() {},
+          errorOutput() { return ""; },
+        };
+      }
+      if (!executable) {
+        throw new Error("ProcessException: Permission denied");
+      }
+      const writes = [];
+      let resolveWait;
+      const waitPromise = new Promise((r) => { resolveWait = r; });
+      const rec = { cmd, args, writes, finish: (code = 0) => resolveWait(code) };
+      spawned.push(rec);
+      return {
+        pid: 9402,
+        write(text) { writes.push(text); },
+        wait() { return waitPromise; },
+        kill() { resolveWait(0); },
+        errorOutput() { return ""; },
+      };
+    },
+  };
+
+  t.after(async () => {
+    currentSnapshot = { track: null, playing: false, position: 0, duration: 0, updatedAt: Date.now() };
+    await plugin?.playback(currentSnapshot);
+    spawned.forEach((s) => s.finish?.(0));
+    globalThis.host = previousHost;
+  });
+
+  const plugin = await import(`../index.js?chmod=${Date.now()}`);
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(spawned.length, 2);
+  assert.equal(spawned[0].cmd, "/bin/chmod");
+  assert.deepEqual(spawned[0].args, ["u+x", "/tmp/ypm-test/bin/darwin-arm64/statusbar-lyrics"]);
+  assert.equal(spawned[1].cmd, "bin/darwin-arm64/statusbar-lyrics");
+  assert.equal(spawned[1].writes.at(-1), JSON.stringify({ text: "修复权限后的歌词" }) + "\n");
+});
+
+test("index.js selects darwin-amd64 helper binary on Intel Macs", async (t) => {
+  const spawned = [];
+  const track = { source: "netease", id: "x1", name: "IntelSong", duration: 180000 };
+  let currentSnapshot = {
+    track,
+    playing: true,
+    position: 0,
+    duration: 180000,
+    updatedAt: Date.now(),
+  };
+  const lyricsSnapshot = {
+    track,
+    loading: false,
+    lyrics: { lines: [{ start: 0, text: "Intel Mac 歌词" }] },
+  };
+
+  const previousHost = globalThis.host;
+  globalThis.host = {
+    platform: "darwin",
+    arch: "x64",
+    pid: 82828,
+    ui: { toast() {} },
+    player: {
+      async current() { return currentSnapshot; },
+      async lyrics() { return lyricsSnapshot; },
+    },
+    spawn(cmd, args) {
+      const writes = [];
+      let resolveWait;
+      const waitPromise = new Promise((r) => { resolveWait = r; });
+      const rec = { cmd, args, writes, finish: (code = 0) => resolveWait(code) };
+      spawned.push(rec);
+      return {
+        pid: 9500,
+        write(text) { writes.push(text); },
+        wait() { return waitPromise; },
+        kill() { resolveWait(0); },
+        errorOutput() { return ""; },
+      };
+    },
+  };
+
+  t.after(async () => {
+    currentSnapshot = { track: null, playing: false, position: 0, duration: 0, updatedAt: Date.now() };
+    await plugin?.playback(currentSnapshot);
+    spawned.forEach((s) => s.finish(0));
+    globalThis.host = previousHost;
+  });
+
+  const plugin = await import(`../index.js?amd64=${Date.now()}`);
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].cmd, "bin/darwin-amd64/statusbar-lyrics");
+  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "Intel Mac 歌词" }) + "\n");
+});

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-mkdir -p bin/darwin-arm64
-swiftc -O -framework AppKit helper/main.swift -o bin/darwin-arm64/statusbar-lyrics
-chmod +x bin/darwin-arm64/statusbar-lyrics
+mkdir -p bin/darwin-arm64 bin/darwin-amd64
+swiftc -O -target arm64-apple-macosx13.0 -framework AppKit helper/main.swift -o bin/darwin-arm64/statusbar-lyrics
+swiftc -O -target x86_64-apple-macosx13.0 -framework AppKit helper/main.swift -o bin/darwin-amd64/statusbar-lyrics
+chmod +x bin/darwin-arm64/statusbar-lyrics bin/darwin-amd64/statusbar-lyrics
