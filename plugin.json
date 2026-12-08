@@ -1,0 +1,18 @@
+{
+  "id": "suixin.statusbar-lyrics",
+  "name": "状态栏歌词",
+  "version": "0.2.0",
+  "description": "在 macOS 顶部状态栏显示当前播放歌曲的原文纯歌词，无歌词时自动按曲目与文件名检索。",
+  "author": "suixin",
+  "minAppVersion": "3.1.0",
+  "main": "index.js",
+  "permissions": {
+    "player": ["state", "lyrics"],
+    "process": ["bin/darwin-arm64/statusbar-lyrics"],
+    "network": [
+      "lrclib.net",
+      "lyrics.kugou.com",
+      "music.163.com"
+    ]
+  }
+}
