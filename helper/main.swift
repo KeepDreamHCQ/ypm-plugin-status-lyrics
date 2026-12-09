@@ -21,9 +21,9 @@ private enum ThemeTokens {
     static let buttonCornerRadius: CGFloat = 14
 
     static let fallbackTint = NSColor(srgbRed: 0x18 / 255.0, green: 0x18 / 255.0, blue: 0x1B / 255.0, alpha: 0.48)
-    static let coverTint = NSColor(srgbRed: 0x18 / 255.0, green: 0x18 / 255.0, blue: 0x1B / 255.0, alpha: 0.24)
-    static let scrimTop = NSColor(srgbRed: 16.0 / 255.0, green: 16.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.34)
-    static let scrimBottom = NSColor(srgbRed: 12.0 / 255.0, green: 12.0 / 255.0, blue: 16.0 / 255.0, alpha: 0.58)
+    static let coverTint = NSColor(srgbRed: 0x18 / 255.0, green: 0x18 / 255.0, blue: 0x1B / 255.0, alpha: 0.16)
+    static let scrimTop = NSColor(srgbRed: 14.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0, alpha: 0.26)
+    static let scrimBottom = NSColor(srgbRed: 10.0 / 255.0, green: 10.0 / 255.0, blue: 14.0 / 255.0, alpha: 0.46)
     static let hoverBg = NSColor(white: 1.0, alpha: 0.16)
     static let cardBorder = NSColor(white: 1.0, alpha: 0.14)
     static let divider = NSColor(white: 1.0, alpha: 0.12)
@@ -81,9 +81,25 @@ private func decodeThumbnailCGImage(from data: Data, maxPixelSize: Int = 520) ->
     return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
 }
 
+private func normalizedCoverURL(_ url: URL) -> URL {
+    guard let host = url.host?.lowercased(), host.hasSuffix(".music.126.net") else {
+        return url
+    }
+    guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+        return url
+    }
+    if components.scheme?.lowercased() == "http" {
+        components.scheme = "https"
+    }
+    if url.query == nil || url.query?.isEmpty == true {
+        components.queryItems = [URLQueryItem(name: "param", value: "512y512")]
+    }
+    return components.url ?? url
+}
+
 @MainActor
 private final class CoverImageLoader {
-    nonisolated private static let maxPayloadBytes = 8 * 1024 * 1024
+    nonisolated private static let maxPayloadBytes = 32 * 1024 * 1024
     private let cache = NSCache<NSString, CGImage>()
     private let session: URLSession
     private var currentUrl = ""
@@ -93,8 +109,8 @@ private final class CoverImageLoader {
     init() {
         cache.countLimit = 24
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 6
-        config.timeoutIntervalForResource = 10
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 20
         config.urlCache = nil
         session = URLSession(configuration: config)
     }
@@ -153,8 +169,8 @@ private final class CoverImageLoader {
             return
         }
 
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 6
+        var request = URLRequest(url: normalizedCoverURL(url))
+        request.timeoutInterval = 12
         let task = session.dataTask(with: request) { [weak self] data, response, error in
             var decoded: CGImage?
             if error == nil,
@@ -291,6 +307,10 @@ private final class ControlIconButton: NSView {
 
         iconLayer.isGeometryFlipped = true
         iconLayer.fillColor = ThemeTokens.ink.cgColor
+        iconLayer.shadowColor = NSColor.black.cgColor
+        iconLayer.shadowOpacity = 0.40
+        iconLayer.shadowRadius = 2.5
+        iconLayer.shadowOffset = CGSize(width: 0, height: 1)
         layer?.addSublayer(iconLayer)
 
         setAccessibilityElement(true)
@@ -576,7 +596,7 @@ private final class BackdropLayerView: NSView {
         if let image {
             baseTintLayer.backgroundColor = ThemeTokens.coverTint.cgColor
             coverLayer.contents = image
-            coverLayer.opacity = 0.56
+            coverLayer.opacity = 0.68
         } else {
             baseTintLayer.backgroundColor = ThemeTokens.fallbackTint.cgColor
             coverLayer.contents = nil
@@ -601,6 +621,9 @@ private final class LyricsPopoverController {
     var onAction: ((String) -> Void)?
 
     var isVisible: Bool { panel.isVisible && !isClosing }
+    var wasJustHiddenByMonitor: Bool {
+        ProcessInfo.processInfo.systemUptime - lastMonitorHideUptime < 0.25
+    }
 
     private let panel: NonActivatingPanel
     private let cardView = CardRootView()
@@ -619,6 +642,8 @@ private final class LyricsPopoverController {
     private var screenObserver: NSObjectProtocol?
     private var animationToken: UInt = 0
     private var isClosing = false
+    private var openEventTimestamp: TimeInterval = 0
+    private var lastMonitorHideUptime: TimeInterval = 0
 
     init() {
         panel = NonActivatingPanel(
@@ -672,6 +697,7 @@ private final class LyricsPopoverController {
         titleLabel.cell?.truncatesLastVisibleLine = true
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        Self.applyTextShadow(to: titleLabel)
 
         artistLabel.translatesAutoresizingMaskIntoConstraints = false
         artistLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
@@ -682,6 +708,7 @@ private final class LyricsPopoverController {
         artistLabel.cell?.truncatesLastVisibleLine = true
         artistLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         artistLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        Self.applyTextShadow(to: artistLabel)
 
         let metaStack = NSStackView(views: [titleLabel, artistLabel])
         metaStack.translatesAutoresizingMaskIntoConstraints = false
@@ -751,6 +778,14 @@ private final class LyricsPopoverController {
         ])
     }
 
+    private static func applyTextShadow(to label: NSTextField) {
+        label.wantsLayer = true
+        label.layer?.shadowColor = NSColor.black.cgColor
+        label.layer?.shadowOpacity = 0.55
+        label.layer?.shadowRadius = 2.5
+        label.layer?.shadowOffset = CGSize(width: 0, height: -1)
+    }
+
     func setCoverImage(_ image: CGImage?) {
         backdropView.setCoverImage(image, animated: panel.isVisible)
     }
@@ -773,6 +808,8 @@ private final class LyricsPopoverController {
         isClosing = false
         animationToken &+= 1
         let token = animationToken
+        openEventTimestamp = NSApp.currentEvent?.timestamp ?? 0
+        lastMonitorHideUptime = 0
 
         prevButton.resetInteractionState()
         playPauseButton.resetInteractionState()
@@ -797,7 +834,12 @@ private final class LyricsPopoverController {
         }
     }
 
-    func hide() {
+    func hide(fromMonitor: Bool = false) {
+        if fromMonitor {
+            lastMonitorHideUptime = ProcessInfo.processInfo.systemUptime
+        } else {
+            lastMonitorHideUptime = 0
+        }
         guard panel.isVisible else {
             removeMonitors()
             return
@@ -855,20 +897,35 @@ private final class LyricsPopoverController {
             ?? NSScreen.screens.first(where: { $0.frame.intersects(rect) })
     }
 
+    private func isClickOnAnchorButton(_ event: NSEvent, at screenLocation: NSPoint) -> Bool {
+        guard let button = anchorButton, let win = button.window else {
+            return false
+        }
+        if event.window === win {
+            return true
+        }
+        if win.frame.insetBy(dx: -2, dy: -6).contains(screenLocation) {
+            return true
+        }
+        if let buttonRect = screenRect(of: button), buttonRect.insetBy(dx: -2, dy: -6).contains(screenLocation) {
+            return true
+        }
+        return false
+    }
+
     private func handleMouseEvent(_ event: NSEvent) {
         guard isVisible else { return }
+        if openEventTimestamp > 0 && event.timestamp == openEventTimestamp {
+            return
+        }
         let loc = NSEvent.mouseLocation
         if panel.frame.contains(loc) {
             return
         }
-        if event.type == .leftMouseDown,
-           let button = anchorButton,
-           let buttonRect = screenRect(of: button),
-           buttonRect.contains(loc)
-        {
+        if event.type == .leftMouseDown && isClickOnAnchorButton(event, at: loc) {
             return
         }
-        hide()
+        hide(fromMonitor: true)
     }
 
     private func installMonitors() {
@@ -951,7 +1008,7 @@ private final class StatusBarController: NSObject {
             button.title = ""
             button.target = self
             button.action = #selector(statusBarButtonClicked)
-            button.sendAction(on: [.leftMouseUp])
+            button.sendAction(on: [.leftMouseDown])
         }
 
         popover.onAction = { action in
@@ -1027,6 +1084,9 @@ private final class StatusBarController: NSObject {
     @objc private func statusBarButtonClicked() {
         if popover.isVisible {
             popover.hide()
+            return
+        }
+        if popover.wasJustHiddenByMonitor {
             return
         }
         guard !currentText.isEmpty, let button = statusItem.button else {
