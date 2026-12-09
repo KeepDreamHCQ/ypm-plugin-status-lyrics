@@ -1,5 +1,6 @@
-import { extractOriginalLines, findActiveLine, hasUsableLyrics, parseLrc, trackKey } from "./lyrics.js";
+import { extractOriginalLines, findActiveLine, hasUsableLyrics, normalizeLineText, parseLrc, trackKey } from "./lyrics.js";
 import { resolveLyricsForTrack } from "./resolver.js";
+import { sendMcpPlaybackControl } from "./control.js";
 
 const ARCH_MAP = { arm64: "arm64", amd64: "amd64", x64: "amd64", x86_64: "amd64" };
 const RESYNC_MS = 15000;
@@ -14,7 +15,7 @@ let playerState = { track: null, playing: false, position: 0, duration: 0, updat
 let lyricsTrackKey = "";
 let lines = [];
 let helper = null;
-let lastSentText = null;
+let lastSentPayload = null;
 let nextTimer = null;
 let resyncTimer = null;
 let loadingRetryTimer = null;
@@ -23,10 +24,14 @@ let stateSeq = 0;
 let lyricsSeq = 0;
 let lastSpawnAttempt = 0;
 let permissionHintShown = false;
+let controlHintShown = false;
+let mcpAuthHintShown = false;
+let mcpReadOnlyHintShown = false;
 let unsupportedPlatformLogged = false;
 let activeSearchController = null;
 let chmodDone = false;
 let chmodPromise = null;
+let controlRefreshTimer = null;
 
 function resolveHelperBin(h) {
   if (!h || h.platform !== "darwin") return null;
@@ -62,6 +67,130 @@ function clearLoadingRetry(resetCount = true) {
   }
 }
 
+function clearControlRefreshTimer() {
+  if (controlRefreshTimer !== null) {
+    clearTimeout(controlRefreshTimer);
+    controlRefreshTimer = null;
+  }
+}
+
+function extractCoverUrl(track) {
+  const raw = track?.album?.imageUrl ?? track?.imageUrl ?? "";
+  if (typeof raw !== "string") return "";
+  return raw.replace(/[\r\n]+/g, "").trim();
+}
+
+function formatTrackMeta(track) {
+  const hasTrack = Boolean(trackKey(track));
+  if (!hasTrack) {
+    return { hasTrack: false, title: "", artist: "", coverUrl: "" };
+  }
+  const title = normalizeLineText(track?.name || "");
+  const artist = Array.isArray(track?.artists)
+    ? track.artists.map((a) => normalizeLineText(a?.name || "")).filter(Boolean).join(", ")
+    : "";
+  const coverUrl = extractCoverUrl(track);
+  return { hasTrack: true, title, artist, coverUrl };
+}
+
+async function handlePlaybackControlAction(proc, action) {
+  const h = getHost();
+  let port = "";
+  let token = "";
+  try {
+    port = h?.setting?.("mcpPort") || "";
+    token = h?.setting?.("mcpToken") || "";
+  } catch {}
+
+  const res = await sendMcpPlaybackControl(action, { port, token });
+  if (res.ok) {
+    controlHintShown = false;
+    mcpAuthHintShown = false;
+    mcpReadOnlyHintShown = false;
+    clearControlRefreshTimer();
+    controlRefreshTimer = setTimeout(() => {
+      controlRefreshTimer = null;
+      refreshState().catch(() => {});
+    }, 120);
+    return;
+  }
+
+  if (res.reason === "unauthorized") {
+    if (!mcpAuthHintShown) {
+      mcpAuthHintShown = true;
+      try {
+        h?.ui?.toast?.("本地 MCP 需要身份验证，请在插件设置中填写 MCP Token");
+      } catch {}
+      console.warn("statusbar-lyrics MCP unauthorized:", res.status);
+    }
+    return;
+  }
+
+  if (res.reason === "readonly") {
+    if (!mcpReadOnlyHintShown) {
+      mcpReadOnlyHintShown = true;
+      try {
+        h?.ui?.toast?.("YesPlayMusic MCP 当前为只读模式，关闭只读后即可控制播放");
+      } catch {}
+      console.warn("statusbar-lyrics MCP readonly:", res.message || "");
+    }
+    return;
+  }
+
+  if (helper === proc) {
+    try {
+      proc.write(JSON.stringify({ fallbackControl: action }) + "\n");
+    } catch (e) {
+      console.warn("statusbar-lyrics fallbackControl write failed:", e);
+    }
+  }
+}
+
+function handleHelperMessage(proc, msg) {
+  if (!msg || typeof msg !== "object") return;
+  const h = getHost();
+  if (msg.controlError === "need_setup") {
+    if (!controlHintShown) {
+      controlHintShown = true;
+      try {
+        h?.ui?.toast?.("请开启 YesPlayMusic「设置 → MCP」本地服务，或为状态栏歌词授予系统辅助功能权限");
+      } catch {}
+      console.warn("statusbar-lyrics control needs MCP or Accessibility setup");
+    }
+    return;
+  }
+
+  if (typeof msg.action === "string") {
+    handlePlaybackControlAction(proc, msg.action).catch((e) => {
+      console.warn("statusbar-lyrics control failed:", e);
+    });
+  }
+}
+
+function startHelperReader(proc) {
+  if (typeof proc?.readLine !== "function") return;
+  (async () => {
+    while (helper === proc) {
+      let line;
+      try {
+        line = await proc.readLine();
+      } catch {
+        break;
+      }
+      if (line === null || line === undefined || helper !== proc) break;
+      const trimmed = String(line).trim();
+      if (!trimmed) continue;
+      let msg = null;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      handleHelperMessage(proc, msg);
+    }
+  })().catch(() => {});
+}
+
 function ensureHelper(text) {
   const h = getHost();
   if (!h) return null;
@@ -87,14 +216,15 @@ function ensureHelper(text) {
     const args = h.pid ? ["--parent-pid", String(h.pid)] : [];
     const proc = h.spawn(binPath, args);
     helper = proc;
-    lastSentText = null;
+    lastSentPayload = null;
     permissionHintShown = false;
+    startHelperReader(proc);
 
     proc.wait().then(
       (code) => {
         if (helper === proc) {
           helper = null;
-          lastSentText = null;
+          lastSentPayload = null;
         }
         if (code !== 0) {
           let stderr = "";
@@ -107,7 +237,7 @@ function ensureHelper(text) {
       () => {
         if (helper === proc) {
           helper = null;
-          lastSentText = null;
+          lastSentPayload = null;
         }
       },
     );
@@ -155,20 +285,30 @@ function ensureHelper(text) {
 
 function sendText(text) {
   const normalized = typeof text === "string" ? text : "";
-  if (normalized === lastSentText && (helper || normalized === "")) return;
+  const meta = formatTrackMeta(playerState.track);
+  const serialized = JSON.stringify({
+    text: normalized,
+    title: meta.title,
+    artist: meta.artist,
+    playing: Boolean(playerState.playing && meta.hasTrack),
+    hasTrack: meta.hasTrack,
+    coverUrl: meta.coverUrl,
+  });
+
+  if (serialized === lastSentPayload && (helper || normalized === "")) return;
 
   const proc = ensureHelper(normalized);
   if (!proc) {
-    if (normalized === "") lastSentText = "";
+    if (normalized === "") lastSentPayload = serialized;
     return;
   }
 
   try {
-    proc.write(JSON.stringify({ text: normalized }) + "\n");
-    lastSentText = normalized;
+    proc.write(serialized + "\n");
+    lastSentPayload = serialized;
   } catch {
     if (helper === proc) helper = null;
-    lastSentText = null;
+    lastSentPayload = null;
   }
 }
 
@@ -342,6 +482,7 @@ function applyPlayerSnapshot(snap) {
   } else if (!currentKey) {
     abortActiveSearch();
     clearLoadingRetry();
+    clearControlRefreshTimer();
     lines = [];
     lyricsTrackKey = "";
   }

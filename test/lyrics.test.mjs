@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,6 +19,22 @@ import {
   resolveLyricsForTrack,
   scoreCandidate,
 } from "../resolver.js";
+import {
+  DEFAULT_MCP_PORT,
+  parseMcpPort,
+  sendMcpPlaybackControl,
+} from "../control.js";
+
+function payloadLine({
+  text = "",
+  title = "",
+  artist = "",
+  playing = false,
+  hasTrack = false,
+  coverUrl = "",
+} = {}) {
+  return JSON.stringify({ text, title, artist, playing, hasTrack, coverUrl }) + "\n";
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HELPER_PATH = path.resolve(__dirname, "../bin/darwin-arm64/statusbar-lyrics");
@@ -207,34 +224,61 @@ test("index.js host bridge integration: spawn, advance, pause, track switch, and
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].cmd, "bin/darwin-arm64/statusbar-lyrics");
   assert.deepEqual(spawned[0].args, ["--parent-pid", "42424"]);
-  assert.equal(spawned[0].writes[0], JSON.stringify({ text: "第一句" }) + "\n");
+  assert.equal(
+    spawned[0].writes[0],
+    payloadLine({ text: "第一句", title: "Song A", playing: true, hasTrack: true }),
+  );
 
   // 2. Timer auto-advances to 第二句.
   await new Promise((r) => setTimeout(r, 260));
   assert.ok(
-    spawned[0].writes.includes(JSON.stringify({ text: "第二句" }) + "\n"),
+    spawned[0].writes.includes(
+      payloadLine({ text: "第二句", title: "Song A", playing: true, hasTrack: true }),
+    ),
     `Expected auto-advance to 第二句, got: ${JSON.stringify(spawned[0].writes)}`,
   );
 
-  // 3. Pause clears status bar.
+  // 3. Pause clears status bar text while keeping hasTrack: true and playing: false for open popovers.
   currentSnapshot = { track: track1, playing: false, position: 300, updatedAt: Date.now() };
   await plugin.playback(currentSnapshot);
-  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "" }) + "\n");
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({ text: "", title: "Song A", playing: false, hasTrack: true }),
+  );
 
   // 4. Track switch immediately clears stale lyrics before new lyricsChanged arrives.
   const track2 = { source: "netease", id: "202", name: "Song B" };
   currentSnapshot = { track: track2, playing: true, position: 0, updatedAt: Date.now() };
   lyricsSnapshot = { track: track2, loading: true, lyrics: null };
   await plugin.playback(currentSnapshot);
-  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "" }) + "\n");
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({ text: "", title: "Song B", playing: true, hasTrack: true }),
+  );
 
   // Clean up timers by pausing/clearing track at end of test.
   currentSnapshot = { track: null, playing: false, position: 0, updatedAt: Date.now() };
   await plugin.playback(currentSnapshot);
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({ text: "", title: "", playing: false, hasTrack: false }),
+  );
   spawned[0].finish(0);
 });
 
-test("native swift helper starts, handles JSON updates, and exits 0 on stdin EOF", async () => {
+test("native swift helper starts, handles legacy/extended JSON + cover updates, and exits 0 on stdin EOF", async (t) => {
+  const tmpCover = path.join(os.tmpdir(), `ypm-cover-${Date.now()}.png`);
+  fs.writeFileSync(
+    tmpCover,
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+      "base64",
+    ),
+  );
+  t.after(() => {
+    try { fs.unlinkSync(tmpCover); } catch {}
+  });
+
   const child = spawn(HELPER_PATH, [], { stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (chunk) => {
@@ -257,9 +301,31 @@ test("native swift helper starts, handles JSON updates, and exits 0 on stdin EOF
   });
 
   child.stdin.write(JSON.stringify({ text: "测试歌词" }) + "\n");
-  await new Promise((r) => setTimeout(r, 150));
-  child.stdin.write(JSON.stringify({ text: "" }) + "\n");
+  await new Promise((r) => setTimeout(r, 120));
+  child.stdin.write(
+    payloadLine({
+      text: "测试歌词第二句",
+      title: "Song Title",
+      artist: "Artist A, Artist B",
+      playing: true,
+      hasTrack: true,
+      coverUrl: `file://${tmpCover}`,
+    }),
+  );
   await new Promise((r) => setTimeout(r, 100));
+  child.stdin.write(
+    payloadLine({
+      text: "",
+      title: "Song Title",
+      artist: "Artist A, Artist B",
+      playing: false,
+      hasTrack: true,
+      coverUrl: "ftp://unsupported.example/cover.jpg",
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 80));
+  child.stdin.write(payloadLine({ text: "", title: "", artist: "", playing: false, hasTrack: false, coverUrl: "" }));
+  await new Promise((r) => setTimeout(r, 80));
   child.stdin.end();
 
   const { code, signal } = await exitPromise;
@@ -634,7 +700,10 @@ test("index.js fallback resolution, host.storage caching, race-free track switch
   await plugin.playback(currentSnapshot);
   await plugin.lyricsChanged(lyricsSnapshot);
   assert.equal(fetchCalls.length, 0);
-  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "自带歌词" }) + "\n");
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({ text: "自带歌词", title: "Native Song", playing: true, hasTrack: true }),
+  );
 
   // 2. Track with loading=true does NOT fetch prematurely.
   const noLyricTrack = {
@@ -655,7 +724,16 @@ test("index.js fallback resolution, host.storage caching, race-free track switch
   await plugin.lyricsChanged(lyricsSnapshot);
   await new Promise((r) => setTimeout(r, 40));
   assert.ok(fetchCalls.length > 0);
-  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "兜底检索到的第一句" }) + "\n");
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({
+      text: "兜底检索到的第一句",
+      title: "咻咻满-茶花开了",
+      artist: "未知歌手",
+      playing: true,
+      hasTrack: true,
+    }),
+  );
 
   // 4. Replaying same track hits host.storage cache with ZERO additional fetch calls.
   const countBeforeCacheReplay = fetchCalls.length;
@@ -669,7 +747,16 @@ test("index.js fallback resolution, host.storage caching, race-free track switch
   await plugin.playback(currentSnapshot);
   await plugin.lyricsChanged(lyricsSnapshot);
   assert.equal(fetchCalls.length, countBeforeCacheReplay);
-  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "兜底检索到的第一句" }) + "\n");
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({
+      text: "兜底检索到的第一句",
+      title: "咻咻满-茶花开了",
+      artist: "未知歌手",
+      playing: true,
+      hasTrack: true,
+    }),
+  );
 
   // 5. All-network-failure does NOT poison cache with a 24h miss entry.
   fetchMode = "fail";
@@ -698,12 +785,15 @@ test("index.js fallback resolution, host.storage caching, race-free track switch
   await plugin.lyricsChanged(lyricsSnapshot);
   slowRejecter?.();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "新歌歌词" }) + "\n");
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({ text: "新歌歌词", title: "FastSong", playing: true, hasTrack: true }),
+  );
 });
 
 test("QuickJS compatibility: plugin sources do not use AbortSignal.any", () => {
   const pluginDir = path.resolve(__dirname, "..");
-  for (const name of ["index.js", "lyrics.js", "resolver.js"]) {
+  for (const name of ["index.js", "lyrics.js", "resolver.js", "control.js"]) {
     const src = fs.readFileSync(path.join(pluginDir, name), "utf8");
     assert.equal(src.includes("AbortSignal.any"), false, `${name} must not use AbortSignal.any`);
   }
@@ -836,7 +926,16 @@ test("index.js retries host.player.lyrics() when stuck in loading: true and trig
 
   assert.ok(lyricsCalls >= 2, `Expected retry call to host.player.lyrics(), got ${lyricsCalls}`);
   assert.equal(spawned.length, 1);
-  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "重试后加载出的第一句" }) + "\n");
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({
+      text: "重试后加载出的第一句",
+      title: "咻咻满-茶花开了",
+      artist: "未知歌手",
+      playing: true,
+      hasTrack: true,
+    }),
+  );
 });
 
 test("extractOriginalLines treats placeholder-only lyrics as empty while preserving real lyrics", () => {
@@ -982,9 +1081,18 @@ test("index.js treats host placeholder lyric [00:00.00]暂无歌词 as missing a
   await new Promise((r) => setTimeout(r, 40));
 
   const allWrites = spawned.flatMap((s) => s.writes);
-  assert.equal(allWrites.includes(JSON.stringify({ text: "暂无歌词" }) + "\n"), false);
+  assert.equal(allWrites.some((line) => JSON.parse(line).text === "暂无歌词"), false);
   assert.equal(spawned.length, 1);
-  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "那是一座座山连着山的小村庄" }) + "\n");
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({
+      text: "那是一座座山连着山的小村庄",
+      title: "咻咻满-茶花开了",
+      artist: "未知歌手",
+      playing: true,
+      hasTrack: true,
+    }),
+  );
 });
 
 test("index.js recovers missing +x permission after ZIP install via /bin/chmod", async (t) => {
@@ -1059,7 +1167,10 @@ test("index.js recovers missing +x permission after ZIP install via /bin/chmod",
   assert.equal(spawned[0].cmd, "/bin/chmod");
   assert.deepEqual(spawned[0].args, ["u+x", "/tmp/ypm-test/bin/darwin-arm64/statusbar-lyrics"]);
   assert.equal(spawned[1].cmd, "bin/darwin-arm64/statusbar-lyrics");
-  assert.equal(spawned[1].writes.at(-1), JSON.stringify({ text: "修复权限后的歌词" }) + "\n");
+  assert.equal(
+    spawned[1].writes.at(-1),
+    payloadLine({ text: "修复权限后的歌词", title: "ZipSong", playing: true, hasTrack: true }),
+  );
 });
 
 test("index.js selects darwin-amd64 helper binary on Intel Macs", async (t) => {
@@ -1116,5 +1227,259 @@ test("index.js selects darwin-amd64 helper binary on Intel Macs", async (t) => {
 
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].cmd, "bin/darwin-amd64/statusbar-lyrics");
-  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ text: "Intel Mac 歌词" }) + "\n");
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({ text: "Intel Mac 歌词", title: "IntelSong", playing: true, hasTrack: true }),
+  );
+});
+
+test("control.js parseMcpPort and sendMcpPlaybackControl handle success, auth, readonly, and errors", async () => {
+  assert.equal(parseMcpPort(""), DEFAULT_MCP_PORT);
+  assert.equal(parseMcpPort("  19999 "), 19999);
+  assert.equal(parseMcpPort("80"), DEFAULT_MCP_PORT);
+  assert.equal(parseMcpPort("abc"), DEFAULT_MCP_PORT);
+
+  const requests = [];
+  const okRes = await sendMcpPlaybackControl("next", {
+    port: "19999",
+    token: " sec-token ",
+    fetchImpl: async (url, init) => {
+      requests.push({ url, init });
+      return jsonResponse({ jsonrpc: "2.0", id: 1, result: { content: [] } });
+    },
+  });
+  assert.deepEqual(okRes, { ok: true });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "http://127.0.0.1:19999/mcp");
+  assert.equal(requests[0].init.method, "POST");
+  assert.equal(requests[0].init.headers["Content-Type"], "application/json");
+  assert.equal(requests[0].init.headers.Authorization, "Bearer sec-token");
+  assert.deepEqual(JSON.parse(requests[0].init.body), {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: {
+      name: "control_playback",
+      arguments: { action: "next" },
+    },
+  });
+
+  const authFail = await sendMcpPlaybackControl("toggle", {
+    fetchImpl: async () => jsonResponse({ error: "Unauthorized" }, 401),
+  });
+  assert.equal(authFail.ok, false);
+  assert.equal(authFail.reason, "unauthorized");
+
+  const roFail = await sendMcpPlaybackControl("prev", {
+    fetchImpl: async () =>
+      jsonResponse({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { isError: true, content: [{ type: "text", text: "Tool is disabled because MCP read-only mode is enabled." }] },
+      }),
+  });
+  assert.equal(roFail.ok, false);
+  assert.equal(roFail.reason, "readonly");
+
+  const unreachable = await sendMcpPlaybackControl("toggle", {
+    fetchImpl: async () => {
+      throw new Error("ECONNREFUSED");
+    },
+  });
+  assert.equal(unreachable.ok, false);
+  assert.equal(unreachable.reason, "unreachable");
+
+  const invalid = await sendMcpPlaybackControl("seek", {
+    fetchImpl: async () => jsonResponse({}),
+  });
+  assert.deepEqual(invalid, { ok: false, reason: "invalid_action" });
+});
+
+test("index.js forwards popup metadata, executes MCP actions, and falls back to media keys", async (t) => {
+  const spawned = [];
+  const toasts = [];
+  const mcpCalls = [];
+  let mcpMode = "ok";
+  let currentCalls = 0;
+  let mcpToken = "tok123";
+
+  const track = {
+    source: "netease",
+    id: "p1",
+    name: "茶花开了",
+    artists: [{ name: "咻咻满" }, { name: "合唱" }],
+    album: { id: "al1", name: "茶花", imageUrl: "https://example.com/cover.jpg" },
+    duration: 281000,
+  };
+  let currentSnapshot = {
+    track,
+    playing: true,
+    position: 0,
+    duration: 281000,
+    updatedAt: Date.now(),
+  };
+  const lyricsSnapshot = {
+    track,
+    loading: false,
+    lyrics: { lines: [{ start: 0, text: "那是一座座山" }] },
+  };
+
+  const previousHost = globalThis.host;
+  const previousFetch = globalThis.fetch;
+
+  let pushStdoutLine = null;
+  let endStdout = null;
+
+  globalThis.host = {
+    platform: "darwin",
+    arch: "arm64",
+    pid: 91919,
+    setting(key) {
+      if (key === "mcpPort") return "19888";
+      if (key === "mcpToken") return mcpToken;
+      return "";
+    },
+    ui: {
+      toast(msg) {
+        toasts.push(msg);
+      },
+    },
+    player: {
+      async current() {
+        currentCalls++;
+        return currentSnapshot;
+      },
+      async lyrics() {
+        return lyricsSnapshot;
+      },
+    },
+    spawn(cmd, args) {
+      const writes = [];
+      const lineQueue = [];
+      let readerResolve = null;
+      let closed = false;
+      let resolveWait;
+      const waitPromise = new Promise((r) => { resolveWait = r; });
+
+      pushStdoutLine = (obj) => {
+        const line = typeof obj === "string" ? obj : JSON.stringify(obj);
+        if (readerResolve) {
+          const r = readerResolve;
+          readerResolve = null;
+          r(line);
+        } else {
+          lineQueue.push(line);
+        }
+      };
+      endStdout = () => {
+        closed = true;
+        if (readerResolve) {
+          const r = readerResolve;
+          readerResolve = null;
+          r(null);
+        }
+      };
+
+      const rec = { cmd, args, writes, finish: (code = 0) => resolveWait(code) };
+      spawned.push(rec);
+      return {
+        pid: 9600,
+        write(text) { writes.push(text); },
+        readLine() {
+          if (lineQueue.length > 0) return Promise.resolve(lineQueue.shift());
+          if (closed) return Promise.resolve(null);
+          return new Promise((resolve) => {
+            readerResolve = resolve;
+          });
+        },
+        wait() { return waitPromise; },
+        kill() {
+          endStdout?.();
+          resolveWait(0);
+        },
+        errorOutput() { return ""; },
+      };
+    },
+  };
+
+  globalThis.fetch = async (url, init) => {
+    mcpCalls.push({ url, init });
+    if (mcpMode === "ok") {
+      return jsonResponse({ jsonrpc: "2.0", id: 1, result: { content: [] } });
+    }
+    if (mcpMode === "401") {
+      return jsonResponse({ error: "Unauthorized" }, 401);
+    }
+    if (mcpMode === "readonly") {
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { isError: true, content: [{ text: "MCP read-only mode is enabled." }] },
+      });
+    }
+    throw new Error("connect ECONNREFUSED");
+  };
+
+  t.after(async () => {
+    endStdout?.();
+    currentSnapshot = { track: null, playing: false, position: 0, duration: 0, updatedAt: Date.now() };
+    await plugin?.playback(currentSnapshot);
+    spawned.forEach((s) => s.finish(0));
+    globalThis.host = previousHost;
+    globalThis.fetch = previousFetch;
+  });
+
+  const plugin = await import(`../index.js?popup=${Date.now()}`);
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(spawned.length, 1);
+  assert.equal(
+    spawned[0].writes.at(-1),
+    payloadLine({
+      text: "那是一座座山",
+      title: "茶花开了",
+      artist: "咻咻满, 合唱",
+      playing: true,
+      hasTrack: true,
+      coverUrl: "https://example.com/cover.jpg",
+    }),
+  );
+
+  // 1. Clicking toggle invokes local MCP on configured port/token and triggers quick state refresh.
+  const callsBeforeClick = currentCalls;
+  pushStdoutLine({ action: "toggle" });
+  await new Promise((r) => setTimeout(r, 170));
+  assert.equal(mcpCalls.length, 1);
+  assert.equal(mcpCalls[0].url, "http://127.0.0.1:19888/mcp");
+  assert.equal(mcpCalls[0].init.headers.Authorization, "Bearer tok123");
+  assert.equal(JSON.parse(mcpCalls[0].init.body).params.arguments.action, "toggle");
+  assert.ok(currentCalls > callsBeforeClick);
+
+  // 2. Unauthorized MCP shows one-time toast without sending media-key fallback.
+  mcpMode = "401";
+  const writesBefore401 = spawned[0].writes.length;
+  pushStdoutLine({ action: "prev" });
+  pushStdoutLine({ action: "prev" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(spawned[0].writes.length, writesBefore401);
+  assert.equal(toasts.length, 1);
+
+  // 3. Readonly MCP shows one-time toast without sending media-key fallback.
+  mcpMode = "readonly";
+  pushStdoutLine({ action: "next" });
+  pushStdoutLine({ action: "next" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(spawned[0].writes.length, writesBefore401);
+  assert.equal(toasts.length, 2);
+
+  // 4. Unreachable MCP falls back to writing fallbackControl to helper stdin, and need_setup toasts once.
+  mcpMode = "down";
+  pushStdoutLine({ action: "next" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(spawned[0].writes.at(-1), JSON.stringify({ fallbackControl: "next" }) + "\n");
+
+  pushStdoutLine({ controlError: "need_setup" });
+  pushStdoutLine({ controlError: "need_setup" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(toasts.length, 3);
 });

@@ -1,8 +1,8 @@
 {
   "id": "suixin.statusbar-lyrics",
   "name": "状态栏歌词",
-  "version": "0.2.1",
-  "description": "在 macOS 顶部状态栏显示当前播放歌曲的原文纯歌词，无歌词时自动按曲目与文件名检索。",
+  "version": "0.3.0",
+  "description": "在 macOS 顶部状态栏显示当前播放歌曲的原文纯歌词，点击歌词可展开迷你播放控制弹窗，无歌词时自动按曲目与文件名检索。",
   "author": "suixin",
   "repository": "https://github.com/KeepDreamHCQ/ypm-plugin-status-lyrics",
   "minAppVersion": "3.1.0",
@@ -15,9 +15,23 @@
       "bin/darwin-amd64/statusbar-lyrics"
     ],
     "network": [
+      "127.0.0.1",
       "lrclib.net",
       "lyrics.kugou.com",
       "music.163.com"
     ]
-  }
+  },
+  "settings": [
+    {
+      "key": "mcpPort",
+      "label": "本地 MCP 端口",
+      "help": "在 YesPlayMusic「设置 → MCP」开启本地 MCP 服务后用于直控播放，默认 18888"
+    },
+    {
+      "key": "mcpToken",
+      "label": "本地 MCP Token",
+      "type": "password",
+      "help": "仅在开启 MCP 身份验证时需要填写"
+    }
+  ]
 }
