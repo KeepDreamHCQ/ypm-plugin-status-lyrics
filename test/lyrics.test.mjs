@@ -238,13 +238,25 @@ test("index.js host bridge integration: spawn, advance, pause, track switch, and
     `Expected auto-advance to 第二句, got: ${JSON.stringify(spawned[0].writes)}`,
   );
 
-  // 3. Pause clears status bar text while keeping hasTrack: true and playing: false for open popovers.
+  // 3. Pause keeps the active lyric line at the frozen position without scheduling advancement.
   currentSnapshot = { track: track1, playing: false, position: 300, updatedAt: Date.now() };
   await plugin.playback(currentSnapshot);
   assert.equal(
     spawned[0].writes.at(-1),
-    payloadLine({ text: "", title: "Song A", playing: false, hasTrack: true }),
+    payloadLine({ text: "第二句", title: "Song A", playing: false, hasTrack: true }),
   );
+
+  currentSnapshot = { track: track1, playing: false, position: 50, updatedAt: Date.now() - 500 };
+  await plugin.playback(currentSnapshot);
+  const pausedLine = payloadLine({ text: "第一句", title: "Song A", playing: false, hasTrack: true });
+  assert.equal(spawned[0].writes.at(-1), pausedLine);
+
+  const writesWhilePaused = spawned[0].writes.length;
+  await new Promise((r) => setTimeout(r, 240));
+  assert.equal(spawned[0].writes.length, writesWhilePaused);
+
+  await plugin.lyricsChanged(lyricsSnapshot);
+  assert.equal(spawned[0].writes.at(-1), pausedLine);
 
   // 4. Track switch immediately clears stale lyrics before new lyricsChanged arrives.
   const track2 = { source: "netease", id: "202", name: "Song B" };

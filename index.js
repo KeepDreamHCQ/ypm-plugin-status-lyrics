@@ -315,15 +315,22 @@ function sendText(text) {
 function syncDisplay() {
   clearNextTimer();
   const currentKey = trackKey(playerState.track);
-  if (!playerState.playing || !currentKey || currentKey !== lyricsTrackKey || lines.length === 0) {
+  if (!currentKey || currentKey !== lyricsTrackKey || lines.length === 0) {
     sendText("");
     if (!playerState.playing || !currentKey) stopResyncTimer();
     return;
   }
 
-  const pos = playerState.position + Math.max(0, Date.now() - playerState.updatedAt);
+  const pos = playerState.playing
+    ? playerState.position + Math.max(0, Date.now() - playerState.updatedAt)
+    : playerState.position;
   const { text, nextChangeMs } = findActiveLine(lines, pos);
   sendText(text);
+
+  if (!playerState.playing) {
+    stopResyncTimer();
+    return;
+  }
 
   if (nextChangeMs !== null) {
     const delay = Math.max(25, Math.min(nextChangeMs - pos + 15, 60000));
